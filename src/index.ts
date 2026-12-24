@@ -1,10 +1,11 @@
 import type { GenericOAuthConfig } from "better-auth/plugins/generic-oauth";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
+import { createAuthorization, safeEqual } from "./authorization.js";
 import { bridgeRoutes, redirectAllowlist } from "./bridge-routes.js";
 
 const LASTFM_AUTHORIZE_URL = "https://www.last.fm/api/auth/";
 const LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/";
-const DEFAULT_TTL_MS = 10 * 60 * 1000;
+const STORE_FAILURE = "Authorization storage failed. Restart sign-in.";
 
 export type PendingAuthorization = {
   kind: "authorization";
@@ -85,10 +86,6 @@ export type LastfmAdapterOptions = {
   fetch?: typeof fetch;
 };
 
-function randomId() {
-  return randomBytes(32).toString("base64url");
-}
-
 function md5(value: string) {
   return createHash("md5").update(value, "utf8").digest("hex");
 }
@@ -103,12 +100,6 @@ function apiSignature(params: Record<string, string>, apiSecret: string) {
   return md5(`${signedParams}${apiSecret}`);
 }
 
-function safeEqual(left: string, right: string) {
-  const a = Buffer.from(left);
-  const b = Buffer.from(right);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -119,7 +110,7 @@ function json(data: unknown, status = 200) {
   });
 }
 
-function badRequest(message: string, status = 400) {
+function textResponse(message: string, status = 400) {
   return new Response(message, {
     status,
     headers: { "cache-control": "no-store" },
@@ -171,9 +162,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
   if (!options.apiKey || !options.apiSecret || !options.clientSecret) {
     throw new Error("apiKey, apiSecret, and clientSecret are required");
   }
-  const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
-  if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > DEFAULT_TTL_MS)
-    throw new Error("ttlMs must be between 1 and 600000");
+  const authorization = createAuthorization(options.store, options.ttlMs);
   const fetchImpl = options.fetch ?? fetch;
 
   async function handle(request: Request): Promise<Response> {
@@ -184,11 +173,12 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       const redirectUri = url.searchParams.get("redirect_uri");
       const clientState = url.searchParams.get("state");
       const clientId = url.searchParams.get("client_id");
-      if (clientId !== options.apiKey) return badRequest("Invalid client_id.");
+      if (clientId !== options.apiKey)
+        return textResponse("Invalid client_id.");
       if (!redirectUri || !allowedRedirectUris.has(redirectUri))
-        return badRequest("Invalid redirect_uri.");
+        return textResponse("Invalid redirect_uri.");
       if (!clientState || clientState.length > 512)
-        return badRequest("Missing or invalid state.");
+        return textResponse("Missing or invalid state.");
 
       const challenge = url.searchParams.get("code_challenge");
       if (
@@ -197,14 +187,16 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
         !challenge ||
         !/^[A-Za-z0-9_-]{43}$/.test(challenge)
       )
-        return badRequest("Authorization code with S256 PKCE required.");
-      const bridgeState = randomId();
-      await options.store.put(
-        bridgeState,
-        { kind: "authorization", redirectUri, clientState, challenge },
-        Date.now() + ttlMs,
-      );
-      const callback = setQuery(routes.callbackUrl, { state: bridgeState });
+        return textResponse("Authorization code with S256 PKCE required.");
+      const started = await authorization.beginAuthorization({
+        redirectUri,
+        clientState,
+        challenge,
+      });
+      if ("error" in started) return textResponse(STORE_FAILURE, 500);
+      const callback = setQuery(routes.callbackUrl, {
+        state: started.bridgeState,
+      });
       const lastfmUrl = new URL(LASTFM_AUTHORIZE_URL);
       lastfmUrl.searchParams.set("api_key", options.apiKey);
       lastfmUrl.searchParams.set("cb", callback.toString());
@@ -222,27 +214,18 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       const bridgeState = url.searchParams.get("state");
       const lastfmToken = url.searchParams.get("token");
       if (!bridgeState || !/^[A-Za-z0-9_-]{43}$/.test(bridgeState))
-        return badRequest("Missing or invalid state.");
+        return textResponse("Missing or invalid state.");
       if (!lastfmToken || lastfmToken.length > 1024)
-        return badRequest("Missing or invalid Last.fm token.");
-      const pending = await options.store.take(bridgeState);
-      if (!pending || pending.kind !== "authorization")
-        return badRequest("Invalid or expired authorization state.");
-
-      const code = randomId();
-      await options.store.put(
-        code,
-        {
-          kind: "exchange",
-          redirectUri: pending.redirectUri,
-          challenge: pending.challenge,
-          lastfmToken,
-        },
-        Date.now() + ttlMs,
-      );
-      const redirect = setQuery(pending.redirectUri, {
-        code,
-        state: pending.clientState,
+        return textResponse("Missing or invalid Last.fm token.");
+      const issued = await authorization.issueCode(bridgeState, lastfmToken);
+      if ("error" in issued) {
+        if (issued.error === "store_unavailable")
+          return textResponse(STORE_FAILURE, 500);
+        return textResponse("Invalid or expired authorization state.");
+      }
+      const redirect = setQuery(issued.redirectUri, {
+        code: issued.code,
+        state: issued.clientState,
       });
       return new Response(null, {
         status: 302,
@@ -287,19 +270,19 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
           400,
         );
       }
-      const verifier = params.get("code_verifier");
-      if (!verifier || !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier))
-        return json({ error: "invalid_grant" }, 400);
-      const pending = await options.store.take(code);
-      if (
-        !pending ||
-        pending.kind !== "exchange" ||
-        pending.redirectUri !== redirectUri ||
-        !safeEqual(
-          pending.challenge,
-          createHash("sha256").update(verifier).digest("base64url"),
-        )
-      ) {
+      const redeemed = await authorization.redeemCode(
+        code,
+        redirectUri,
+        params.get("code_verifier"),
+      );
+      if ("error" in redeemed) {
+        if (redeemed.error === "store_unavailable")
+          return json(
+            { error: "server_error", error_description: STORE_FAILURE },
+            500,
+          );
+        if (redeemed.error === "malformed_verifier")
+          return json({ error: "invalid_grant" }, 400);
         return json(
           {
             error: "invalid_grant",
@@ -314,7 +297,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       const tokenParams = {
         method: "auth.getSession",
         api_key: options.apiKey,
-        token: pending.lastfmToken,
+        token: redeemed.lastfmToken,
       };
       const signature = apiSignature(tokenParams, options.apiSecret);
       tokenUrl.search = new URLSearchParams({
@@ -371,7 +354,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       }
     }
 
-    return badRequest("Not found.", 404);
+    return textResponse("Not found.", 404);
   }
 
   return { handle };

@@ -88,7 +88,19 @@ await authClient.signIn.social({ provider: "lastfm", callbackURL: "/" });
 
 Set `baseUrl` and `adapterUrl` to the same public bridge address. Both ignore trailing slashes, so `/api/lastfm///` and `/api/lastfm` both generate `/api/lastfm/authorize`. Incoming routes and allowlisted Better Auth callback URLs must match exactly. Configured URLs cannot contain credentials, a query or a fragment, even a bare `?` or `#`.
 
-Use HTTPS outside loopback. Keep callback queries, outbound Last.fm request URLs, and token responses out of logs. Protect the long-lived session key in Better Auth account storage. Rate-limit public routes. For multiple workers, implement `OneTimeStore` with shared storage. Enforce the absolute expiry passed to `put` and atomically read and remove the record in `take`, for example with Redis GETDEL and an expiry set on write. Each stage lasts at most ten minutes.
+Use HTTPS outside loopback. Keep callback queries, outbound Last.fm request URLs, and token responses out of logs. Protect the long-lived session key in Better Auth account storage. Rate-limit public routes.
+
+## One-time authorization
+
+Bridge state and authorization codes each expire independently. The code gets a fresh lifetime when the bridge accepts the Last.fm callback. Set `ttlMs` to an integer from 1 to 600,000 milliseconds. The default is ten minutes per stage.
+
+- The HTTP handler checks client credentials before redemption. Invalid credentials, a missing redirect URI or a malformed PKCE verifier leave the code available for a corrected request.
+- A well-formed but incorrect verifier or a mismatched redirect URI consumes the code. Once the bridge contacts Last.fm, the code stays consumed even if the exchange fails.
+- A storage failure returns HTTP 500. Restart sign-in. If the bridge already consumed state or a code, it never restores it.
+
+For multiple workers, implement `OneTimeStore` using shared storage. Preserve each key exactly, enforce the absolute expiry in milliseconds passed to `put`, and atomically read and remove an unexpired record in `take`. For example, set an expiry on write and use Redis `GETDEL`.
+
+**Upgrading an existing deployment** — Storage keys now use separate `authorization:` and `exchange:` prefixes. Sending a credential to the wrong route can no longer consume it. Workers using the new keys cannot read pending sign-ins created with the previous format. Deploy all workers together or drain pending sign-ins before upgrading.
 
 ## Development
 
@@ -99,6 +111,6 @@ pnpm build
 npm pack --dry-run
 ```
 
-[Protocol tests](test/adapter.test.ts) cover the signature, rejected redirects, replay, PKCE, and profile validation. [Integration tests](test/better-auth.integration.test.ts) use Better Auth and SQLite with simulated Last.fm responses, including returning users and missing state cookies. No credentials are required for automated tests.
+[Protocol tests](test/adapter.test.ts) cover signing, routing, redirects and profile validation. [Authorization tests](test/authorization.test.ts) cover expiry, concurrent requests, replay, PKCE, retries and storage failures. [Integration tests](test/better-auth.integration.test.ts) use Better Auth and SQLite with simulated Last.fm responses, including returning users and missing state cookies. No credentials are required for automated tests.
 
 Maintained by [@mg6541](https://github.com/mg6541) · [MIT](LICENSE)

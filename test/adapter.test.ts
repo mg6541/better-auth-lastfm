@@ -244,48 +244,6 @@ describe("Last.fm Better Auth bridge", () => {
     );
     expect(replay.status).toBe(400);
   });
-
-  it("requires a matching client secret and only accepts a code once", async () => {
-    const { adapter } = setup();
-    const authorize = await request(
-      adapter,
-      `/authorize?${new URLSearchParams({ ...pkce, redirect_uri: callbackUrl, state: "state", client_id: "test-api-key" })}`,
-    );
-    const bridgeState = new URL(
-      new URL(authorize.headers.get("location")!).searchParams.get("cb")!,
-    ).searchParams.get("state")!;
-    const callback = await request(
-      adapter,
-      `/callback?${new URLSearchParams({ state: bridgeState, token: "one-time" })}`,
-    );
-    const code = new URL(callback.headers.get("location")!).searchParams.get(
-      "code",
-    )!;
-    const form = (clientSecret: string) =>
-      new URLSearchParams({
-        grant_type: "authorization_code",
-        code_verifier: verifier,
-        code,
-        redirect_uri: callbackUrl,
-        client_id: "test-api-key",
-        client_secret: clientSecret,
-      });
-    const invalid = await request(adapter, "/token", {
-      method: "POST",
-      body: form("wrong"),
-    });
-    expect(invalid.status).toBe(400);
-    const valid = await request(adapter, "/token", {
-      method: "POST",
-      body: form(secret),
-    });
-    expect(valid.status).toBe(200);
-    const replay = await request(adapter, "/token", {
-      method: "POST",
-      body: form(secret),
-    });
-    expect(replay.status).toBe(400);
-  });
 });
 
 it("refuses a missing or mismatched registration record", async () => {
@@ -306,36 +264,4 @@ it("refuses a missing or mismatched registration record", async () => {
   } finally {
     vi.unstubAllGlobals();
   }
-});
-
-it("burns a code after a wrong PKCE verifier", async () => {
-  const { adapter, requests } = setup();
-  const params = new URLSearchParams({
-    ...pkce,
-    redirect_uri: callbackUrl,
-    state: "state",
-    client_id: "test-api-key",
-  });
-  const first = await request(adapter, "/authorize?" + params);
-  const cb = new URL(
-    new URL(first.headers.get("location")!).searchParams.get("cb")!,
-  );
-  cb.searchParams.set("token", "one-time");
-  const back = await adapter.handle(new Request(cb));
-  const code = new URL(back.headers.get("location")!).searchParams.get("code")!;
-  for (const code_verifier of ["x".repeat(64), verifier]) {
-    const res = await request(adapter, "/token", {
-      method: "POST",
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        code_verifier,
-        redirect_uri: callbackUrl,
-        client_id: "test-api-key",
-        client_secret: secret,
-      }),
-    });
-    expect(res.status).toBe(400);
-  }
-  expect(requests).toHaveLength(0);
 });
