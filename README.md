@@ -86,6 +86,8 @@ Serve `auth.handler(request)` at `/api/auth/*` and `bridge.handle(request)` at `
 await authClient.signIn.social({ provider: "lastfm", callbackURL: "/" });
 ```
 
+Set `baseUrl` and `adapterUrl` to the same public bridge address. Both ignore trailing slashes, so `/api/lastfm///` and `/api/lastfm` both generate `/api/lastfm/authorize`. Incoming routes and allowlisted Better Auth callback URLs must match exactly. Configured URLs cannot contain credentials, a query or a fragment, even a bare `?` or `#`.
+
 Use HTTPS outside loopback. Keep callback queries, outbound Last.fm request URLs, and token responses out of logs. Protect the long-lived session key in Better Auth account storage. Rate-limit public routes. For multiple workers, implement `OneTimeStore` with shared storage. Enforce the absolute expiry passed to `put` and atomically read and remove the record in `take`, for example with Redis GETDEL and an expiry set on write. Each stage lasts at most ten minutes.
 
 ## Development

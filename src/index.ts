@@ -1,5 +1,6 @@
 import type { GenericOAuthConfig } from "better-auth/plugins/generic-oauth";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { bridgeRoutes, redirectAllowlist } from "./bridge-routes.js";
 
 const LASTFM_AUTHORIZE_URL = "https://www.last.fm/api/auth/";
 const LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/";
@@ -164,32 +165,9 @@ function setQuery(urlString: string, values: Record<string, string>) {
   return url;
 }
 
-function publicUrl(value: string) {
-  const url = new URL(value);
-  const localHttp =
-    url.protocol === "http:" &&
-    ["localhost", "127.0.0.1"].includes(url.hostname);
-  if (
-    (!localHttp && url.protocol !== "https:") ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
-  ) {
-    throw new Error(
-      "Expected an HTTPS URL without credentials, query or fragment (HTTP allowed on loopback)",
-    );
-  }
-  return url;
-}
-
 export function createLastfmAdapter(options: LastfmAdapterOptions) {
-  const baseUrl = publicUrl(options.baseUrl);
-  const bridgePath = baseUrl.pathname.replace(/\/+$/, "");
-  const allowedRedirectUris = new Set(options.allowedRedirectUris);
-  if (!allowedRedirectUris.size)
-    throw new Error("At least one callback URI is required");
-  for (const uri of allowedRedirectUris) publicUrl(uri);
+  const routes = bridgeRoutes(options.baseUrl);
+  const allowedRedirectUris = redirectAllowlist(options.allowedRedirectUris);
   if (!options.apiKey || !options.apiSecret || !options.clientSecret) {
     throw new Error("apiKey, apiSecret, and clientSecret are required");
   }
@@ -200,14 +178,9 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
 
   async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if (
-      url.origin !== baseUrl.origin ||
-      !url.pathname.startsWith(bridgePath + "/")
-    )
-      return badRequest("Not found.", 404);
-    const route = url.pathname.slice(bridgePath.length + 1);
+    const route = routes.match(url, request.method);
 
-    if (route === "authorize" && request.method === "GET") {
+    if (route === "authorize") {
       const redirectUri = url.searchParams.get("redirect_uri");
       const clientState = url.searchParams.get("state");
       const clientId = url.searchParams.get("client_id");
@@ -231,9 +204,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
         { kind: "authorization", redirectUri, clientState, challenge },
         Date.now() + ttlMs,
       );
-      const callback = new URL(baseUrl);
-      callback.pathname = bridgePath + "/callback";
-      callback.searchParams.set("state", bridgeState);
+      const callback = setQuery(routes.callbackUrl, { state: bridgeState });
       const lastfmUrl = new URL(LASTFM_AUTHORIZE_URL);
       lastfmUrl.searchParams.set("api_key", options.apiKey);
       lastfmUrl.searchParams.set("cb", callback.toString());
@@ -247,7 +218,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       });
     }
 
-    if (route === "callback" && request.method === "GET") {
+    if (route === "callback") {
       const bridgeState = url.searchParams.get("state");
       const lastfmToken = url.searchParams.get("token");
       if (!bridgeState || !/^[A-Za-z0-9_-]{43}$/.test(bridgeState))
@@ -283,7 +254,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       });
     }
 
-    if (route === "token" && request.method === "POST") {
+    if (route === "token") {
       const body = await readBodyLimited(request, 16_384);
       if (body === null)
         return json(
@@ -413,14 +384,14 @@ export function lastfmProvider(config: {
   adapterClientSecret: string;
   providerId?: string;
 }): GenericOAuthConfig {
-  const base = publicUrl(config.adapterUrl).href.replace(/\/$/, "");
+  const routes = bridgeRoutes(config.adapterUrl);
   return {
     providerId: config.providerId ?? "lastfm",
     clientId: config.apiKey,
     clientSecret: config.adapterClientSecret,
     tokenEndpointAuth: { method: "client_secret_post" as const },
-    authorizationUrl: `${base}/authorize`,
-    tokenUrl: `${base}/token`,
+    authorizationUrl: routes.authorizationUrl,
+    tokenUrl: routes.tokenUrl,
     pkce: true,
     scopes: [],
     accountSubject: ({ profile }) => {

@@ -8,14 +8,15 @@ import {
 } from "../src/index.js";
 
 const origin = "http://localhost:3000";
-const adapterUrl = origin + "/bridge";
 const callback = origin + "/api/auth/callback/lastfm";
 const apiKey = "lastfm-test-api-key";
 const clientSecret = "test-bridge-secret";
 
 afterEach(() => vi.unstubAllGlobals());
 
-async function setup() {
+async function setup(mount = "/bridge", expectedMount = mount) {
+  const adapterUrl = origin + mount;
+  const expectedBase = origin + expectedMount;
   const exchange = vi.fn(async () =>
     Response.json({
       session: { key: "session-secret", name: "Listener" },
@@ -53,7 +54,7 @@ async function setup() {
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = new Request(input, init);
-      if (req.url === adapterUrl + "/token") return bridge.handle(req);
+      if (req.url === expectedBase + "/token") return bridge.handle(req);
       if (req.url.startsWith("https://ws.audioscrobbler.com/2.0/?"))
         return Response.json({ user: profile });
       throw new Error("Unexpected outbound request");
@@ -69,7 +70,7 @@ async function setup() {
     });
     expect(result.data?.redirect).toBe(true);
     const url = new URL(result.data!.url!);
-    expect(url.origin + url.pathname).toBe(adapterUrl + "/authorize");
+    expect(url.origin + url.pathname).toBe(expectedBase + "/authorize");
     expect(url.searchParams.get("client_id")).toBe(apiKey);
     expect(url.searchParams.get("redirect_uri")).toBe(callback);
     expect(url.searchParams.get("state")).toBeTruthy();
@@ -77,6 +78,7 @@ async function setup() {
     const consent = new URL(redirect.headers.get("location")!);
     expect(consent.origin).toBe("https://www.last.fm");
     const cb = new URL(consent.searchParams.get("cb")!);
+    expect(cb.origin + cb.pathname).toBe(expectedBase + "/callback");
     cb.searchParams.set("token", "one-use-lastfm-token");
     const back = await bridge.handle(new Request(cb));
     const location = new URL(back.headers.get("location")!);
@@ -118,6 +120,19 @@ async function setup() {
     },
   };
 }
+
+it.each([
+  ["/", ""],
+  ["///", ""],
+  ["/api/lastfm", "/api/lastfm"],
+  ["/api/lastfm/", "/api/lastfm"],
+  ["/api/lastfm///", "/api/lastfm"],
+  ["/nested//bridge/", "/nested//bridge"],
+])("completes sign-in with the bridge mounted at %s", async (mount, expected) => {
+  const flow = await setup(mount, expected);
+  await flow.login();
+  expect(flow.exchange).toHaveBeenCalledOnce();
+});
 
 it("recognizes the same returning user when optional profile fields disappear", async () => {
   const flow = await setup();

@@ -6,6 +6,7 @@ import {
   MemoryOneTimeStore,
 } from "../src/index.js";
 
+const bridgeUrl = "https://bridge.example.test";
 const callbackUrl = "https://app.example.test/api/auth/callback/lastfm";
 const secret = "test-lastfm-secret";
 
@@ -16,14 +17,14 @@ const pkce = {
   code_challenge: createHash("sha256").update(verifier).digest("base64url"),
 };
 
-function setup() {
+function setup(baseUrl = bridgeUrl, redirectUri = callbackUrl) {
   const requests: URL[] = [];
   const adapter = createLastfmAdapter({
-    baseUrl: "https://bridge.example.test",
+    baseUrl,
     apiKey: "test-api-key",
     apiSecret: secret,
     clientSecret: secret,
-    allowedRedirectUris: [callbackUrl],
+    allowedRedirectUris: [redirectUri],
     store: new MemoryOneTimeStore(),
     fetch: async (input) => {
       const url = new URL(input.toString());
@@ -44,9 +45,7 @@ async function request(
   path: string,
   init?: RequestInit,
 ) {
-  return adapter.handle(
-    new Request(`https://bridge.example.test${path}`, init),
-  );
+  return adapter.handle(new Request(bridgeUrl + path, init));
 }
 
 describe("Last.fm Better Auth bridge", () => {
@@ -169,25 +168,49 @@ describe("Last.fm Better Auth bridge", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("supports mounting below an application path", async () => {
-    const adapter = createLastfmAdapter({
-      baseUrl: "https://bridge.example.test/api/lastfm-bridge",
-      apiKey: "test-api-key",
-      apiSecret: secret,
-      clientSecret: secret,
-      allowedRedirectUris: [callbackUrl],
-      store: new MemoryOneTimeStore(),
-      fetch: async () => Response.json({}),
+  it.each(["?", "#", "?q=1", "#fragment"])(
+    "rejects configured URLs ending in %s during initialization",
+    (suffix) => {
+      const baseUrl = bridgeUrl + "/api/lastfm" + suffix;
+      expect(() => setup(baseUrl)).toThrow(/query or fragment/);
+      expect(() => setup(bridgeUrl, callbackUrl + suffix)).toThrow(
+        /query or fragment/,
+      );
+      expect(() =>
+        lastfmProvider({
+          adapterUrl: baseUrl,
+          apiKey: "test-api-key",
+          adapterClientSecret: secret,
+        }),
+      ).toThrow(/query or fragment/);
+    },
+  );
+
+  it("matches incoming origins, paths and methods exactly", async () => {
+    const { adapter } = setup(bridgeUrl + "/bridge///");
+    for (const [method, url] of [
+      ["GET", bridgeUrl + "/bridge//authorize"],
+      ["GET", bridgeUrl + "/bridge/callback/"],
+      ["POST", bridgeUrl + "/bridge//token"],
+      ["GET", bridgeUrl + "/bridge/token"],
+      ["GET", "https://other.example.test/bridge/authorize"],
+    ]) {
+      const response = await adapter.handle(new Request(url, { method }));
+      expect(response.status).toBe(404);
+    }
+  });
+
+  it("keeps the exact Better Auth callback allowlist", async () => {
+    const { adapter } = setup();
+    const params = new URLSearchParams({
+      ...pkce,
+      redirect_uri: callbackUrl + "/",
+      state: "state",
+      client_id: "test-api-key",
     });
-    const authorize = await adapter.handle(
-      new Request(
-        `https://bridge.example.test/api/lastfm-bridge/authorize?${new URLSearchParams({ ...pkce, redirect_uri: callbackUrl, state: "state", client_id: "test-api-key" })}`,
-      ),
-    );
-    const lastfmUrl = new URL(authorize.headers.get("location")!);
-    expect(new URL(lastfmUrl.searchParams.get("cb")!).pathname).toBe(
-      "/api/lastfm-bridge/callback",
-    );
+    const response = await request(adapter, "/authorize?" + params);
+    expect(response.status).toBe(400);
+    expect(await response.text()).toBe("Invalid redirect_uri.");
   });
 
   it("rejects unregistered redirect URIs, mismatched state, and replayed callbacks", async () => {
