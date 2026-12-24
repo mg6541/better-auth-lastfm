@@ -165,22 +165,73 @@ describe("One-time authorization", () => {
     expect(flow.exchange).not.toHaveBeenCalled();
   });
 
-  it("consumes the code even if Last.fm rejects the token", async () => {
+  it.each([
+    {
+      scenario: "HTTP rejection",
+      respond: async () => new Response("private details", { status: 401 }),
+      status: 400,
+      description: "Last.fm session exchange failed.",
+    },
+    {
+      scenario: "Last.fm error in a successful HTTP response",
+      respond: async () =>
+        Response.json({
+          error: 14,
+          message: "private details",
+          session: { key: "session", name: "Listener" },
+        }),
+      status: 400,
+      description: "Last.fm returned an invalid session.",
+    },
+    {
+      scenario: "malformed JSON",
+      respond: async () => new Response("private details"),
+      status: 502,
+      description: "Could not reach Last.fm.",
+    },
+    {
+      scenario: "null response",
+      respond: async () => Response.json(null),
+      status: 502,
+      description: "Could not reach Last.fm.",
+    },
+    {
+      scenario: "network failure",
+      respond: async () => {
+        throw new Error("private details");
+      },
+      status: 502,
+      description: "Could not reach Last.fm.",
+    },
+  ])("consumes the code on $scenario", async ({ respond, status, description }) => {
     const flow = setup();
     const code = await flow.issueCode(await flow.begin());
-    flow.exchange.mockResolvedValueOnce(new Response(null, { status: 401 }));
-    expect((await flow.redeem(code)).status).toBe(400);
+    flow.exchange.mockImplementationOnce(respond);
+    const response = await flow.redeem(code);
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual({
+      error: status === 400 ? "invalid_grant" : "server_error",
+      error_description: description,
+    });
     expect((await flow.redeem(code)).status).toBe(400);
     expect(flow.exchange).toHaveBeenCalledOnce();
   });
 
-  it("never restores the code after a failed Last.fm exchange", async () => {
+  it.each([
+    { key: "  ", name: "Listener" },
+    { key: "session", name: "" },
+    { key: 42, name: "Listener" },
+    { key: "session" },
+  ])("rejects an invalid session %j", async (session) => {
     const flow = setup();
     const code = await flow.issueCode(await flow.begin());
-    flow.exchange.mockRejectedValueOnce(new Error("offline"));
-    expect((await flow.redeem(code)).status).toBe(502);
-    expect((await flow.redeem(code)).status).toBe(400);
-    expect(flow.exchange).toHaveBeenCalledOnce();
+    flow.exchange.mockResolvedValueOnce(Response.json({ session }));
+    const response = await flow.redeem(code);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "invalid_grant",
+      error_description: "Last.fm returned an invalid session.",
+    });
   });
 });
 

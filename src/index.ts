@@ -2,9 +2,8 @@ import type { GenericOAuthConfig } from "better-auth/plugins/generic-oauth";
 import { createHash } from "node:crypto";
 import { createAuthorization, safeEqual } from "./authorization.js";
 import { bridgeRoutes, redirectAllowlist } from "./bridge-routes.js";
+import { createLastfmClient } from "./lastfm.js";
 
-const LASTFM_AUTHORIZE_URL = "https://www.last.fm/api/auth/";
-const LASTFM_API_URL = "https://ws.audioscrobbler.com/2.0/";
 const STORE_FAILURE = "Authorization storage failed. Restart sign-in.";
 
 export type PendingAuthorization = {
@@ -86,20 +85,6 @@ export type LastfmAdapterOptions = {
   fetch?: typeof fetch;
 };
 
-function md5(value: string) {
-  return createHash("md5").update(value, "utf8").digest("hex");
-}
-
-function apiSignature(params: Record<string, string>, apiSecret: string) {
-  // Last.fm sorts request parameters by name and excludes format/api_sig.
-  const signedParams = Object.entries(params)
-    .filter(([name]) => name !== "format" && name !== "api_sig")
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([name, value]) => `${name}${value}`)
-    .join("");
-  return md5(`${signedParams}${apiSecret}`);
-}
-
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -163,7 +148,7 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
     throw new Error("apiKey, apiSecret, and clientSecret are required");
   }
   const authorization = createAuthorization(options.store, options.ttlMs);
-  const fetchImpl = options.fetch ?? fetch;
+  const lastfm = createLastfmClient(options.apiKey, options.fetch);
 
   async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -197,13 +182,10 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
       const callback = setQuery(routes.callbackUrl, {
         state: started.bridgeState,
       });
-      const lastfmUrl = new URL(LASTFM_AUTHORIZE_URL);
-      lastfmUrl.searchParams.set("api_key", options.apiKey);
-      lastfmUrl.searchParams.set("cb", callback.toString());
       return new Response(null, {
         status: 302,
         headers: {
-          location: lastfmUrl.toString(),
+          location: lastfm.consentUrl(callback),
           "referrer-policy": "no-referrer",
           "cache-control": "no-store",
         },
@@ -293,65 +275,35 @@ export function createLastfmAdapter(options: LastfmAdapterOptions) {
         );
       }
 
-      const tokenUrl = new URL(LASTFM_API_URL);
-      const tokenParams = {
-        method: "auth.getSession",
-        api_key: options.apiKey,
-        token: redeemed.lastfmToken,
-      };
-      const signature = apiSignature(tokenParams, options.apiSecret);
-      tokenUrl.search = new URLSearchParams({
-        ...tokenParams,
-        api_sig: signature,
-        format: "json",
-      }).toString();
-      try {
-        const response = await fetchImpl(tokenUrl, {
-          redirect: "error",
-          cache: "no-store",
-          signal: AbortSignal.timeout(10000),
-        });
-        if (!response.ok)
+      const session = await lastfm.getSession(
+        redeemed.lastfmToken,
+        options.apiSecret,
+      );
+      if ("error" in session) {
+        if (session.error === "unavailable")
           return json(
             {
-              error: "invalid_grant",
-              error_description: "Last.fm session exchange failed.",
+              error: "server_error",
+              error_description: "Could not reach Last.fm.",
             },
-            400,
+            502,
           );
-        const body = (await response.json()) as {
-          error?: number;
-          message?: string;
-          session?: { key?: string; name?: string };
-        };
-        if (
-          body.error ||
-          typeof body.session?.key !== "string" ||
-          !body.session.key.trim() ||
-          typeof body.session.name !== "string" ||
-          !body.session.name.trim()
-        )
-          return json(
-            {
-              error: "invalid_grant",
-              error_description: "Last.fm returned an invalid session.",
-            },
-            400,
-          );
-        return json({
-          access_token: body.session.key,
-          token_type: "Bearer",
-          lastfm_username: body.session.name,
-        });
-      } catch {
         return json(
           {
-            error: "server_error",
-            error_description: "Could not reach Last.fm.",
+            error: "invalid_grant",
+            error_description:
+              session.error === "rejected"
+                ? "Last.fm session exchange failed."
+                : "Last.fm returned an invalid session.",
           },
-          502,
+          400,
         );
       }
+      return json({
+        access_token: session.data.key,
+        token_type: "Bearer",
+        lastfm_username: session.data.name,
+      });
     }
 
     return textResponse("Not found.", 404);
@@ -366,8 +318,10 @@ export function lastfmProvider(config: {
   apiKey: string;
   adapterClientSecret: string;
   providerId?: string;
+  fetch?: typeof fetch;
 }): GenericOAuthConfig {
   const routes = bridgeRoutes(config.adapterUrl);
+  const lastfm = createLastfmClient(config.apiKey, config.fetch);
   return {
     providerId: config.providerId ?? "lastfm",
     clientId: config.apiKey,
@@ -385,58 +339,17 @@ export function lastfmProvider(config: {
     getUserInfo: async (tokens) => {
       const username = tokens.raw?.lastfm_username;
       if (typeof username !== "string" || !username) return null;
-      // A username can be reassigned. Keep the subject independent of optional
-      // fields such as user.id, and require a matching registration record.
-      const profileRequest = new URL(LASTFM_API_URL);
-      profileRequest.search = new URLSearchParams({
-        method: "user.getInfo",
-        api_key: config.apiKey,
-        user: username,
-        format: "json",
-      }).toString();
-      try {
-        const response = await fetch(profileRequest, {
-          redirect: "error",
-          cache: "no-store",
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!response.ok) return null;
-        const body = (await response.json()) as {
-          error?: number;
-          user?: {
-            name?: string;
-            realname?: string;
-            registered?: { unixtime?: string | number };
-            image?: Array<{ "#text"?: string }>;
-          };
-        };
-        const user = body.user;
-        const registered = user?.registered?.unixtime;
-        if (
-          body.error ||
-          typeof user?.name !== "string" ||
-          user.name.toLowerCase() !== username.toLowerCase() ||
-          (typeof registered !== "string" && typeof registered !== "number") ||
-          !/^[1-9]\d{8,10}$/.test(String(registered))
-        )
-          return null;
-        const image = user.image?.[2]?.["#text"];
-        return {
-          id: `${username.toLowerCase()}:${registered}`,
-          username,
-          name:
-            (typeof user.realname === "string" && user.realname.trim()) ||
-            username,
-          image:
-            typeof image === "string" && image.startsWith("https://")
-              ? image
-              : undefined,
-          emailVerified: false,
-          profileUrl: `https://www.last.fm/user/${encodeURIComponent(username)}`,
-        };
-      } catch {
-        return null;
-      }
+      const profile = await lastfm.getProfile(username);
+      if (!profile) return null;
+      // Reassigned usernames must not inherit a previous listener's account.
+      return {
+        id: `${username.toLowerCase()}:${profile.registered}`,
+        username,
+        name: profile.name,
+        image: profile.image,
+        emailVerified: false,
+        profileUrl: profile.profileUrl,
+      };
     },
     mapProfileToUser: (profile) => {
       if (profile.id == null)

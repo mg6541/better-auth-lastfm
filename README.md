@@ -90,6 +90,8 @@ Set `baseUrl` and `adapterUrl` to the same public bridge address. Both ignore tr
 
 Use HTTPS outside loopback. Keep callback queries, outbound Last.fm request URLs, and token responses out of logs. Protect the long-lived session key in Better Auth account storage. Rate-limit public routes.
 
+Both `createLastfmAdapter` and `lastfmProvider` accept an optional `fetch` function. The adapter uses it for the signed session exchange and the provider uses it for public profile lookup. Both default to the runtime’s `fetch`. For tests, pass a mock to each without replacing the global function.
+
 ## One-time authorization
 
 Bridge state and authorization codes each expire independently. The code gets a fresh lifetime when the bridge accepts the Last.fm callback. Set `ttlMs` to an integer from 1 to 600,000 milliseconds. The default is ten minutes per stage.
@@ -111,6 +113,6 @@ pnpm build
 npm pack --dry-run
 ```
 
-[Protocol tests](test/adapter.test.ts) cover signing, routing, redirects and profile validation. [Authorization tests](test/authorization.test.ts) cover expiry, concurrent requests, replay, PKCE, retries and storage failures. [Integration tests](test/better-auth.integration.test.ts) use Better Auth and SQLite with simulated Last.fm responses, including returning users and missing state cookies. No credentials are required for automated tests.
+[Protocol tests](test/adapter.test.ts) cover signing, routing and redirects. [Provider tests](test/provider.test.ts) cover profile validation and verify that profile requests omit the session key. [Authorization tests](test/authorization.test.ts) cover expiry, concurrent requests, replay, PKCE, retries and storage failures. [Integration tests](test/better-auth.integration.test.ts) use Better Auth and SQLite with simulated Last.fm responses, including returning users and missing state cookies. No credentials are required for automated tests.
 
 Maintained by [@mg6541](https://github.com/mg6541) · [MIT](LICENSE)

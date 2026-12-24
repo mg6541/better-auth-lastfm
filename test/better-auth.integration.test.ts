@@ -31,6 +31,11 @@ async function setup(mount = "/bridge", expectedMount = mount) {
     store: new MemoryOneTimeStore(),
     fetch: exchange,
   });
+  let profile: object = {
+    name: "Listener",
+    id: "123",
+    registered: { unixtime: "1260054213" },
+  };
   const { auth, client, cookieSetter } = await getTestInstance({
     logger: { disabled: true },
     plugins: [
@@ -40,23 +45,17 @@ async function setup(mount = "/bridge", expectedMount = mount) {
             adapterUrl,
             apiKey,
             adapterClientSecret: clientSecret,
+            fetch: async () => Response.json({ user: profile }),
           }),
         ],
       }),
     ],
   });
-  let profile: object = {
-    name: "Listener",
-    id: "123",
-    registered: { unixtime: "1260054213" },
-  };
   vi.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = new Request(input, init);
       if (req.url === expectedBase + "/token") return bridge.handle(req);
-      if (req.url.startsWith("https://ws.audioscrobbler.com/2.0/?"))
-        return Response.json({ user: profile });
       throw new Error("Unexpected outbound request");
     },
   );

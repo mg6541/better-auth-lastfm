@@ -18,7 +18,11 @@ const pkce = {
 };
 
 function setup(baseUrl = bridgeUrl, redirectUri = callbackUrl) {
-  const requests: URL[] = [];
+  const exchange = vi.fn<typeof fetch>(async () =>
+    Response.json({
+      session: { key: "lastfm-session-key", name: "radioheadfan" },
+    }),
+  );
   const adapter = createLastfmAdapter({
     baseUrl,
     apiKey: "test-api-key",
@@ -26,18 +30,9 @@ function setup(baseUrl = bridgeUrl, redirectUri = callbackUrl) {
     clientSecret: secret,
     allowedRedirectUris: [redirectUri],
     store: new MemoryOneTimeStore(),
-    fetch: async (input) => {
-      const url = new URL(input.toString());
-      requests.push(url);
-      if (url.searchParams.get("method") === "auth.getSession") {
-        return Response.json({
-          session: { key: "lastfm-session-key", name: "radioheadfan" },
-        });
-      }
-      throw new Error("Unexpected method");
-    },
+    fetch: exchange,
   });
-  return { adapter, requests };
+  return { adapter, exchange };
 }
 
 async function request(
@@ -50,7 +45,7 @@ async function request(
 
 describe("Last.fm Better Auth bridge", () => {
   it("completes the Last.fm authorization and session exchange", async () => {
-    const { adapter, requests } = setup();
+    const { adapter, exchange } = setup();
     const authorize = await request(
       adapter,
       `/authorize?${new URLSearchParams({ ...pkce, redirect_uri: callbackUrl, state: "better-auth-state", client_id: "test-api-key" })}`,
@@ -97,75 +92,27 @@ describe("Last.fm Better Auth bridge", () => {
       token_type: "Bearer",
       lastfm_username: "radioheadfan",
     });
-    const exchange = requests[0]!;
+    expect(exchange).toHaveBeenCalledOnce();
+    const [input, init] = exchange.mock.calls[0]!;
+    const url = new URL(input.toString());
+    expect(url.origin + url.pathname).toBe("https://ws.audioscrobbler.com/2.0/");
+    expect(init).toMatchObject({
+      cache: "no-store",
+      redirect: "error",
+      signal: expect.any(AbortSignal),
+    });
     const expectedSig = createHash("md5")
       .update(
         `api_keytest-api-keymethodauth.getSessiontokenlastfm-one-time-token${secret}`,
       )
       .digest("hex");
-    expect(exchange.searchParams.get("api_sig")).toBe(expectedSig);
-
-    const provider = lastfmProvider({
-      adapterUrl: "https://bridge.example.test",
-      apiKey: "test-api-key",
-      adapterClientSecret: secret,
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      method: "auth.getSession",
+      api_key: "test-api-key",
+      token: "lastfm-one-time-token",
+      api_sig: expectedSig,
+      format: "json",
     });
-    const profileFetch = vi.fn(async (_input: URL) =>
-      Response.json({
-        user: {
-          registered: { unixtime: "1260054213" },
-          name: "radioheadfan",
-          realname: "Radiohead Fan",
-          url: "https://www.last.fm/user/radioheadfan",
-          image: [
-            { "#text": "" },
-            { "#text": "small.png" },
-            { "#text": "https://example.test/medium.png" },
-          ],
-        },
-      }),
-    );
-    vi.stubGlobal("fetch", profileFetch);
-    try {
-      const profile = await provider.getUserInfo!({
-        accessToken: "lastfm-session-key",
-        raw: { lastfm_username: "radioheadfan" },
-      });
-      expect(profile).toEqual({
-        id: "radioheadfan:1260054213",
-        username: "radioheadfan",
-        name: "Radiohead Fan",
-        image: "https://example.test/medium.png",
-        emailVerified: false,
-        profileUrl: "https://www.last.fm/user/radioheadfan",
-      });
-      expect(profileFetch).toHaveBeenCalledOnce();
-      const profileUrl = profileFetch.mock.calls[0]![0];
-      expect(profileUrl.searchParams.get("user")).toBe("radioheadfan");
-      expect(profileUrl.searchParams.has("sk")).toBe(false);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        Response.json(
-          { error: 17, message: "Login required" },
-          { status: 401 },
-        ),
-      ),
-    );
-    try {
-      const rejectedProfile = await provider.getUserInfo!({
-        accessToken: "lastfm-session-key",
-        raw: { lastfm_username: "radioheadfan" },
-      });
-      expect(rejectedProfile).toBeNull();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-    expect(requests).toHaveLength(1);
   });
 
   it.each(["?", "#", "?q=1", "#fragment"])(
@@ -244,24 +191,4 @@ describe("Last.fm Better Auth bridge", () => {
     );
     expect(replay.status).toBe(400);
   });
-});
-
-it("refuses a missing or mismatched registration record", async () => {
-  const provider = lastfmProvider({
-    adapterUrl: "https://bridge.example.test",
-    apiKey: "test-api-key",
-    adapterClientSecret: secret,
-  });
-  const tokens = { accessToken: "test", raw: { lastfm_username: "Listener" } };
-  try {
-    for (const user of [
-      { name: "Listener" },
-      { name: "Another", registered: { unixtime: "1260054213" } },
-    ]) {
-      vi.stubGlobal("fetch", async () => Response.json({ user }));
-      expect(await provider.getUserInfo!(tokens)).toBeNull();
-    }
-  } finally {
-    vi.unstubAllGlobals();
-  }
 });
