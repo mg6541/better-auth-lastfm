@@ -1,21 +1,38 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   createLastfmAdapter,
   lastfmProvider,
   MemoryOneTimeStore,
-} from "../src/index.js";
+} from "../../src/index.js";
 
 const bridgeUrl = "https://bridge.example.test";
 const callbackUrl = "https://app.example.test/api/auth/callback/lastfm";
 const secret = "test-lastfm-secret";
-
 const verifier = "v".repeat(64);
+
 const pkce = {
   response_type: "code",
   code_challenge_method: "S256",
   code_challenge: createHash("sha256").update(verifier).digest("base64url"),
 };
+
+function authorizationPath(redirectUri: string, state: string) {
+  const params = new URLSearchParams({
+    ...pkce,
+    redirect_uri: redirectUri,
+    state,
+    client_id: "test-api-key",
+  });
+
+  return "/authorize?" + params;
+}
+
+function callbackPath(state: string, token: string) {
+  const params = new URLSearchParams({ state, token });
+
+  return "/callback?" + params;
+}
 
 function setup(baseUrl = bridgeUrl, redirectUri = callbackUrl) {
   const exchange = vi.fn<typeof fetch>(async () =>
@@ -23,6 +40,7 @@ function setup(baseUrl = bridgeUrl, redirectUri = callbackUrl) {
       session: { key: "lastfm-session-key", name: "radioheadfan" },
     }),
   );
+
   const adapter = createLastfmAdapter({
     baseUrl,
     apiKey: "test-api-key",
@@ -32,6 +50,7 @@ function setup(baseUrl = bridgeUrl, redirectUri = callbackUrl) {
     store: new MemoryOneTimeStore(),
     fetch: exchange,
   });
+
   return { adapter, exchange };
 }
 
@@ -44,34 +63,43 @@ async function request(
 }
 
 describe("Last.fm Better Auth bridge", () => {
-  it("completes the Last.fm authorization and session exchange", async () => {
+  test("completes the Last.fm authorization and session exchange", async () => {
     const { adapter, exchange } = setup();
+
     const authorize = await request(
       adapter,
-      `/authorize?${new URLSearchParams({ ...pkce, redirect_uri: callbackUrl, state: "better-auth-state", client_id: "test-api-key" })}`,
+      authorizationPath(callbackUrl, "better-auth-state"),
     );
+
     expect(authorize.status).toBe(302);
+
     const lastfmUrl = new URL(authorize.headers.get("location")!);
+
     expect(lastfmUrl.origin + lastfmUrl.pathname).toBe(
       "https://www.last.fm/api/auth/",
     );
     expect(lastfmUrl.searchParams.get("api_key")).toBe("test-api-key");
+
     const bridgeState = new URL(
       lastfmUrl.searchParams.get("cb")!,
     ).searchParams.get("state");
 
     const callback = await request(
       adapter,
-      `/callback?${new URLSearchParams({ state: bridgeState!, token: "lastfm-one-time-token" })}`,
+      callbackPath(bridgeState!, "lastfm-one-time-token"),
     );
+
     expect(callback.status).toBe(302);
+
     const betterAuthCallback = new URL(callback.headers.get("location")!);
+
     expect(betterAuthCallback.origin + betterAuthCallback.pathname).toBe(
       "https://app.example.test/api/auth/callback/lastfm",
     );
     expect(betterAuthCallback.searchParams.get("state")).toBe(
       "better-auth-state",
     );
+
     const code = betterAuthCallback.searchParams.get("code")!;
 
     const token = await request(adapter, "/token", {
@@ -86,6 +114,7 @@ describe("Last.fm Better Auth bridge", () => {
         client_secret: secret,
       }),
     });
+
     expect(token.status).toBe(200);
     expect(await token.json()).toEqual({
       access_token: "lastfm-session-key",
@@ -93,19 +122,25 @@ describe("Last.fm Better Auth bridge", () => {
       lastfm_username: "radioheadfan",
     });
     expect(exchange).toHaveBeenCalledOnce();
+
     const [input, init] = exchange.mock.calls[0]!;
     const url = new URL(input.toString());
-    expect(url.origin + url.pathname).toBe("https://ws.audioscrobbler.com/2.0/");
+
+    expect(url.origin + url.pathname).toBe(
+      "https://ws.audioscrobbler.com/2.0/",
+    );
     expect(init).toMatchObject({
       cache: "no-store",
       redirect: "error",
       signal: expect.any(AbortSignal),
     });
+
     const expectedSig = createHash("md5")
       .update(
         `api_keytest-api-keymethodauth.getSessiontokenlastfm-one-time-token${secret}`,
       )
       .digest("hex");
+
     expect(Object.fromEntries(url.searchParams)).toEqual({
       method: "auth.getSession",
       api_key: "test-api-key",
@@ -115,10 +150,11 @@ describe("Last.fm Better Auth bridge", () => {
     });
   });
 
-  it.each(["?", "#", "?q=1", "#fragment"])(
+  test.each(["?", "#", "?q=1", "#fragment"])(
     "rejects configured URLs ending in %s during initialization",
     (suffix) => {
       const baseUrl = bridgeUrl + "/api/lastfm" + suffix;
+
       expect(() => setup(baseUrl)).toThrow(/query or fragment/);
       expect(() => setup(bridgeUrl, callbackUrl + suffix)).toThrow(
         /query or fragment/,
@@ -133,8 +169,9 @@ describe("Last.fm Better Auth bridge", () => {
     },
   );
 
-  it("matches incoming origins, paths and methods exactly", async () => {
+  test("matches incoming origins, paths and methods exactly", async () => {
     const { adapter } = setup(bridgeUrl + "/bridge///");
+
     for (const [method, url] of [
       ["GET", bridgeUrl + "/bridge//authorize"],
       ["GET", bridgeUrl + "/bridge/callback/"],
@@ -143,52 +180,58 @@ describe("Last.fm Better Auth bridge", () => {
       ["GET", "https://other.example.test/bridge/authorize"],
     ]) {
       const response = await adapter.handle(new Request(url, { method }));
+
       expect(response.status).toBe(404);
     }
   });
 
-  it("keeps the exact Better Auth callback allowlist", async () => {
+  test("keeps the exact Better Auth callback allowlist", async () => {
     const { adapter } = setup();
-    const params = new URLSearchParams({
-      ...pkce,
-      redirect_uri: callbackUrl + "/",
-      state: "state",
-      client_id: "test-api-key",
-    });
-    const response = await request(adapter, "/authorize?" + params);
+
+    const response = await request(
+      adapter,
+      authorizationPath(callbackUrl + "/", "state"),
+    );
+
     expect(response.status).toBe(400);
     expect(await response.text()).toBe("Invalid redirect_uri.");
   });
 
-  it("rejects unregistered redirect URIs, mismatched state, and replayed callbacks", async () => {
+  test("rejects unregistered redirect URIs, mismatched state, and replayed callbacks", async () => {
     const { adapter } = setup();
+
     const openRedirect = await request(
       adapter,
-      `/authorize?${new URLSearchParams({ ...pkce, redirect_uri: "https://attacker.test/steal", state: "state", client_id: "test-api-key" })}`,
+      authorizationPath("https://attacker.test/steal", "state"),
     );
+
     expect(openRedirect.status).toBe(400);
 
     const authorize = await request(
       adapter,
-      `/authorize?${new URLSearchParams({ ...pkce, redirect_uri: callbackUrl, state: "state", client_id: "test-api-key" })}`,
+      authorizationPath(callbackUrl, "state"),
     );
+
     const bridgeState = new URL(
       new URL(authorize.headers.get("location")!).searchParams.get("cb")!,
     ).searchParams.get("state")!;
+
     const badState = await request(
       adapter,
-      `/callback?${new URLSearchParams({ state: "wrong-state", token: "one-time" })}`,
+      callbackPath("wrong-state", "one-time"),
     );
+
     expect(badState.status).toBe(400);
+
     const callback = await request(
       adapter,
-      `/callback?${new URLSearchParams({ state: bridgeState, token: "one-time" })}`,
+      callbackPath(bridgeState, "one-time"),
     );
+
     expect(callback.status).toBe(302);
-    const replay = await request(
-      adapter,
-      `/callback?${new URLSearchParams({ state: bridgeState, token: "replay" })}`,
-    );
+
+    const replay = await request(adapter, callbackPath(bridgeState, "replay"));
+
     expect(replay.status).toBe(400);
   });
 });

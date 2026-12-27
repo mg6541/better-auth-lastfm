@@ -13,7 +13,7 @@ pnpm install --frozen-lockfile
 cp -n .env.example .env
 ```
 
-Fill in `LASTFM_API_KEY` and `LASTFM_API_SECRET` in `.env`, then run `pnpm example`. Open [the local app](http://127.0.0.1:43127), sign in, approve access, and check that you see your name. Sign out and sign back in. The [example](examples/minimal/server.mjs) creates its own secrets and an in-memory SQLite database. Restarting clears all local accounts and sessions.
+Fill in `LASTFM_API_KEY` and `LASTFM_API_SECRET` in `.env`, then run `pnpm example`. Open [the local app](http://127.0.0.1:43127), sign in, approve access, and check that you see your name. Sign out and sign back in. The [example server](examples/minimal/server.mjs) serves the [sign-in page](examples/minimal/index.html) and creates its own secrets and an in-memory SQLite database. Restarting clears all local accounts and sessions.
 
 For a narrower live check, stop the example and run `pnpm smoke:lastfm`. It uses the same port and checks only Last.fm consent and session exchange. The example also exercises the profile lookup, Better Auth callback, and session cookie.
 
@@ -107,12 +107,27 @@ For multiple workers, implement `OneTimeStore` using shared storage. Preserve ea
 ## Development
 
 ```sh
+pnpm format:check
 pnpm typecheck
 pnpm test
 pnpm build
 npm pack --dry-run
 ```
 
-[Protocol tests](test/adapter.test.ts) cover signing, routing and redirects. [Provider tests](test/provider.test.ts) cover profile validation and verify that profile requests omit the session key. [Authorization tests](test/authorization.test.ts) cover expiry, concurrent requests, replay, PKCE, retries and storage failures. [Integration tests](test/better-auth.integration.test.ts) use Better Auth and SQLite with simulated Last.fm responses, including returning users and missing state cookies. No credentials are required for automated tests.
+Run `pnpm format` to apply Prettier to the source, tests, scripts and example.
+
+### Source layout
+
+The [package entry point](src/index.ts) lists the public exports. To follow a sign-in, start with [the bridge router](src/bridge/adapter.ts).
+
+| Directory | Responsibility |
+| --- | --- |
+| [src/bridge](src/bridge) | Route matching, HTTP helpers and one handler each for `/authorize`, `/callback` and `/token` |
+| [src/authorization](src/authorization) | Bridge state, single-use codes, PKCE verification and the in-memory store |
+| [src/lastfm](src/lastfm) | Consent URL, signed session exchange, public profile lookup and shared request handling |
+| [src/better-auth](src/better-auth) | Generic OAuth configuration and mapping Last.fm profiles to Better Auth accounts |
+| [src/types](src/types) | Configuration, bridge, authorization and Last.fm types |
+
+[Bridge tests](test/bridge) cover routing, signing, redirects, expiry, replay, PKCE, concurrent requests and storage failures. [Better Auth tests](test/better-auth) cover profile validation and sign-in with SQLite, including returning users and missing state cookies. Both suites simulate Last.fm responses and run without credentials.
 
 Maintained by [@mg6541](https://github.com/mg6541) · [MIT](LICENSE)

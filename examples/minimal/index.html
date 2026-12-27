@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Last.fm sign-in · Better Auth</title>
+    <style>
+      body {
+        font: 17px/1.5 system-ui;
+        color: #27201f;
+        background: #faf8f5;
+        max-width: 32rem;
+        margin: 18vh auto;
+        padding: 1.5rem;
+      }
+
+      h1 {
+        letter-spacing: -0.04em;
+        margin: 0;
+      }
+
+      button {
+        font: inherit;
+        background: #ae1631;
+        color: white;
+        border: 0;
+        border-radius: 0.5rem;
+        padding: 0.7rem 1rem;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        opacity: 0.55;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Last.fm sign-in</h1>
+      <p role="status">Checking your session…</p>
+      <button disabled>Sign in with Last.fm</button>
+    </main>
+
+    <script type="module">
+      const status = document.querySelector("p");
+      const button = document.querySelector("button");
+
+      try {
+        const result = await fetch("/api/auth/get-session");
+
+        if (!result.ok) {
+          throw new Error();
+        }
+
+        const session = await result.json();
+        const signedIn = Boolean(session?.user);
+
+        status.textContent = signedIn
+          ? "Signed in as " + session.user.name + "."
+          : location.search.includes("error=")
+            ? "Sign-in failed. Check your Last.fm profile and try again."
+            : "Connect your Last.fm account to start a Better Auth session.";
+
+        if (signedIn) {
+          button.textContent = "Sign out";
+        }
+
+        button.disabled = false;
+
+        button.onclick = async () => {
+          button.disabled = true;
+
+          try {
+            const response = await fetch(
+              "/api/auth/" + (signedIn ? "sign-out" : "sign-in/social"),
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(
+                  signedIn
+                    ? {}
+                    : {
+                        provider: "lastfm",
+                        callbackURL: location.origin + "/",
+                        errorCallbackURL: location.origin + "/",
+                      },
+                ),
+              },
+            );
+
+            if (!response.ok) {
+              throw new Error();
+            }
+
+            location.assign(signedIn ? "/" : (await response.json()).url);
+          } catch {
+            status.textContent = "Request failed. Try again.";
+            button.disabled = false;
+          }
+        };
+      } catch {
+        status.textContent = "Could not check the session. Reload to retry.";
+      }
+    </script>
+  </body>
+</html>

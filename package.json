@@ -22,6 +22,8 @@
   },
   "scripts": {
     "build": "tsc",
+    "format": "prettier --write src test examples scripts vitest.config.ts",
+    "format:check": "prettier --check src test examples scripts vitest.config.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.check.json",
     "prepublishOnly": "pnpm build && pnpm test",
@@ -35,6 +37,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "better-auth": "^1.7.0",
+    "prettier": "3.5.3",
     "typescript": "^5.8.0",
     "vitest": "^3.1.0"
   },
